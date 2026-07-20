@@ -8,7 +8,7 @@ model_path = "ckpt/Qwen3-VL-8B-Instruct"
 lora_path = "ckpt/EditScore-Qwen3-VL-8B-Instruct"
 
 scorer = EditScore(
-    backbone="qwen3vl", # set to "qwen3vl_vllm" for faster inference
+    backbone="qwen3vl_vllm", # set to "qwen3vl_vllm" for faster inference
     model_name_or_path=model_path,
     lora_path=lora_path,
     score_range=25,

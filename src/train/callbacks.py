@@ -105,7 +105,7 @@ class TrainingCallback(L.Callback):
             }
             loss_value = outputs["loss"].item() * trainer.accumulate_grad_batches
             report_dict["loss"] = loss_value
-            report_dict["t"] = pl_module.last_t
+            # report_dict["t"] = pl_module.last_t
             if hasattr(pl_module, "last_grpo_stats"):
                 report_dict.update({f"grpo/{k}": v for k, v in pl_module.last_grpo_stats.items()})
             wandb.log(report_dict)
@@ -116,6 +116,13 @@ class TrainingCallback(L.Callback):
                 if hasattr(self, "_data_load_time")
                 else "N/A"
             )
+            reward_str = ""
+            if hasattr(pl_module, "last_grpo_stats"):
+                grpo_stats = pl_module.last_grpo_stats
+                reward_str = (
+                    f", Reward mean: {grpo_stats['reward_mean']:.4f}, "
+                    f"Reward std: {grpo_stats['reward_std']:.4f}"
+                )
             print(
                 f"Epoch: {trainer.current_epoch}, "
                 f"Steps: {self.total_steps}, "
@@ -124,6 +131,7 @@ class TrainingCallback(L.Callback):
                 f"Max gradient size: {max_gradient_size:.4f}, "
                 f"Training time: {self._step_time * 1000:.1f} ms, "
                 f"Data time: {data_load_str}"
+                f"{reward_str}"
             )
 
         # Save LoRA weights at specified intervals

@@ -37,11 +37,15 @@ train:
     project: "Edit"
     run_name: "task-specific-moe-lora-stage2combine-identity-1gpu"
 
-  # ── Router-level GRPO, reward from EditScore-8B (src/train/grpo_rollout.py) ────────────
-  # Present -> training_step calls grpo_step (supervised loss + GRPO term) instead of the
+  # ── Router-level GRPO, reward from EditScore-8B (src/train/router_grpo.py) ────────────
+  # rl_coeff > 0 -> training_step calls rl_step (supervised loss + GRPO term) instead of the
   # plain supervised step(). RL always uses free routing, bypassing task_expert_map below
-  # (fixed routing and router-exploration are contradictory) -- see grpo_step's docstring.
+  # (fixed routing and router-exploration are contradictory) -- see rl_step's docstring.
+  # This algorithm's policy gradient only ever updates lora_route (the router), regardless of
+  # model.train_route_only above -- see config/moe_lora_task_stage2_full_grpo.yaml for the
+  # variant that runs a real trajectory-level policy gradient over every unfrozen LoRA weight.
   rl:
+    algorithm: "router_grpo"
     num_rollouts: 8              # G — stochastic routing samples per input
                                  # Lower -> faster/cheaper steps, higher-variance advantage estimate
     num_sampling_steps: 12       # T — Euler denoising steps for the RL rollout only
@@ -58,7 +62,8 @@ train:
       type: "editscore"
       model_id: "ckpt/Qwen3-VL-8B-Instruct"
       lora_id: "ckpt/EditScore-Qwen3-VL-8B-Instruct"
-      device: "cuda:0"           # separate device from the policy model if VRAM allows
+      device: "cuda:1"           # separate device from the policy model -- now actually honored,
+                                  # see src/train/editscore_reward.py's _pin_qwen3vl_device
       dtype: "bfloat16"
       k_ensemble: 1               # Avg@K judge passes per image (paper's self-ensemble); raise
                                    # once the reward signal itself is validated (cost multiplies by K)

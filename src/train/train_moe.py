@@ -135,10 +135,9 @@ def main():
         num_workers=training_config["dataloader_workers"],
     )
 
-    # Router-level GRPO reward model (see src/train/editscore_reward.py). Loaded once,
-    # in-process, frozen -- only instantiated when the config actually enables RL
-    # (rl_coeff > 0.0), so rl_config can stay in the yaml for a supervised-only run
-    # without paying for the EditScore VLM load.
+    # RL reward model (see src/train/editscore_reward.py). Loaded once, in-process, frozen --
+    # only instantiated when the config actually enables RL (rl_coeff > 0.0), so rl_config can
+    # stay in the yaml for a supervised-only run without paying for the EditScore VLM load.
     rl_config = training_config.get("rl")
     reward_model = None
     if rl_config is not None and rl_config["rl_coeff"] > 0.0:
@@ -163,9 +162,10 @@ def main():
         model_config=config.get("model", {}),
         gradient_checkpointing=training_config.get("gradient_checkpointing", False),
         use_offset_noise=config["use_offset_noise"],
-        task_expert_map=training_config.get("task_expert_map"),
         rl_config=rl_config,
         reward_model=reward_model,
+        accumulate_grad_batches=training_config["accumulate_grad_batches"],
+        gradient_clip_val=training_config.get("gradient_clip_val", 0.5),
     )
 
     # Callbacks for logging and saving checkpoints
@@ -176,15 +176,31 @@ def main():
     )
 
     # Initialize trainer
+    # accelerator="gpu", devices=1 pins Lightning to the single GPU OminiModel/torch.cuda
+    # already picked (see torch.cuda.set_device(rank) above) -- left unset, Lightning's
+    # "auto" devices/strategy sees every visible GPU and spawns its own DDP subprocess (a full
+    # re-execution of this script's main(), independent of and in addition to whatever process
+    # count `accelerate launch` itself was given), which is how the EditScore reward model's
+    # dedicated GPU ends up reclaimed by a second Flux replica.
+    # RL runs use manual optimization (see model.py's rl_step docstring) so that
+    # compute_full_grpo_loss can backward() each recomputed rollout step immediately instead of
+    # accumulating every step's graph before one backward -- Lightning requires accumulation and
+    # clipping to then be done by hand too, and hard-errors at trainer.fit() if the Trainer is
+    # still configured to do them itself (see configuration_validator's
+    # __verify_manual_optimization_support). The real values still apply -- just via
+    # OminiModel.rl_step reading accumulate_grad_batches/gradient_clip_val off the module,
+    # passed into OminiModel(...) above -- instead of via the Trainer.
     trainer = L.Trainer(
-        accumulate_grad_batches=training_config["accumulate_grad_batches"],
+        accelerator="gpu",
+        devices=[1,2,3,4],
+        accumulate_grad_batches=1 if trainable_model.run_rl else training_config["accumulate_grad_batches"],
         callbacks=training_callbacks,
         enable_checkpointing=False,
         enable_progress_bar=False,
         logger=False,
         max_steps=training_config.get("max_steps", -1),
         max_epochs=training_config.get("max_epochs", -1),
-        gradient_clip_val=training_config.get("gradient_clip_val", 0.5),
+        gradient_clip_val=None if trainable_model.run_rl else training_config.get("gradient_clip_val", 0.5),
     )
 
     setattr(trainer, "training_config", training_config)

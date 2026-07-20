@@ -1,5 +1,3 @@
-from contextlib import nullcontext
-
 import lightning as L
 from diffusers.pipelines import FluxPipeline, FluxKontextPipeline, FluxKontextInpaintPipeline
 from diffusers.models.transformers.transformer_flux import FluxTransformer2DModel
@@ -12,19 +10,15 @@ import prodigyopt
 from flux.transformer import tranformer_forward
 from flux.condition import Condition
 from flux.pipeline_tools import encode_images, encode_images_fill, encode_images_kontext, prepare_text_input
-from .rl_utils import set_fixed_routing, clear_fixed_routing, capture_routing_logits, compute_router_similarity_loss
-from .grpo_rollout import RouterGRPOConfig, compute_router_grpo_loss
+from .full_grpo import FullGRPOConfig, compute_full_grpo_loss
 
 
 def _remap_saved_state_dict(saved_state_dict, model, adapter_name="default"):
     """Reverse get_peft_model_state_dict's adapter-name stripping against the real model keys.
 
     get_peft_model_state_dict strips an exact ".{adapter_name}" segment immediately before
-    ".weight" (e.g. "x_embedder.lora_A.default.weight" -> "x_embedder.lora_A.weight"), but
-    leaves MoE expert keys alone since they're named "default_expert_0" etc, not "default" —
-    an inexact match. So each saved key either already matches a model key as-is (experts,
-    router) or needs ".{adapter_name}" re-inserted before ".weight" (everything else). This
-    checks the real key set instead of assuming one or the other, so it doesn't silently
+    ".weight" (e.g. "x_embedder.lora_A.default.weight" -> "x_embedder.lora_A.weight"). This
+    checks the real key set instead of assuming the key needs remapping, so it doesn't silently
     produce a malformed double-adapter key path the way peft's own set_peft_model_state_dict
     does when it blindly re-inserts ".{adapter_name}" into already-adapter-tagged keys.
     """
@@ -54,32 +48,40 @@ class OminiModel(L.LightningModule):
         optimizer_config: dict = None,
         gradient_checkpointing: bool = False,
         use_offset_noise: bool = False,
-        task_expert_map: dict = None,
         rl_config: dict = None,
         reward_model=None,
+        accumulate_grad_batches: int = 1,
+        gradient_clip_val: float = None,
     ):
         # Initialize the LightningModule
         super().__init__()
         self.model_config = model_config
-        # Weight of the router similarity loss (arXiv:2503.16057, Eq. 9-11), which penalizes
-        # MoE experts that collapse into redundant duplicates of each other. 0 disables it.
-        self.router_similarity_coeff = self.model_config.get("router_similarity_coeff", 0.0)
-
         self.optimizer_config = optimizer_config
-        self.task_expert_map = task_expert_map
 
-        # Router-level GRPO (see grpo_rollout.py). `rl_config` is the training_config["rl"]
-        # dict from the yaml; when None (or rl_coeff <= 0), training_step falls back to
-        # plain supervised step().
-        self.run_grpo = (rl_config is not None and rl_config["rl_coeff"] > 0.0)
+        # RL-based finetuning on top of the supervised flow-matching loss. `rl_config` is the
+        # training_config["rl"] dict from the yaml; when None (or rl_coeff <= 0), training_step
+        # falls back to plain supervised step(). Policy = the whole flow-matching trajectory
+        # (SDE reformulation of the Euler sampler, see full_grpo.py), gradient reaches every
+        # unfrozen LoRA weight.
+        self.run_rl = (rl_config is not None and rl_config["rl_coeff"] > 0.0)
         self.rl_config = rl_config
         self.reward_model = reward_model
         if rl_config is not None:
-            grpo_fields = {k: v for k, v in rl_config.items() if k in RouterGRPOConfig.__dataclass_fields__}
-            self.grpo_cfg = RouterGRPOConfig(**grpo_fields)
-            if self.run_grpo:
+            rl_fields = {k: v for k, v in rl_config.items() if k in FullGRPOConfig.__dataclass_fields__}
+            self.rl_cfg = FullGRPOConfig(**rl_fields)
+            if self.run_rl:
                 assert reward_model is not None, "rl_coeff > 0.0 but no reward_model was provided"
-        
+
+        # full_grpo.compute_full_grpo_loss backward()s once per recomputed rollout step instead
+        # of once for the whole rl_step (see its docstring for why) -- Lightning only allows
+        # multiple backward() calls per step under manual optimization, which in turn requires
+        # gradient accumulation/clipping to be done by hand instead of by the Trainer (see
+        # rl_step). Only the RL path needs this; plain supervised runs keep Lightning's default
+        # automatic optimization untouched.
+        self.automatic_optimization = not self.run_rl
+        self.accumulate_grad_batches = accumulate_grad_batches
+        self.gradient_clip_val = gradient_clip_val
+
         # Kontext-dev's transformer takes only the vanilla 64 packed-latent channels and
         # conditions by appending the reference image as extra sequence tokens. Fill-dev's
         # transformer is channel-extended (384) to take noisy+masked-image+mask concatenated
@@ -115,10 +117,7 @@ class OminiModel(L.LightningModule):
         self.transformer.requires_grad_(False)
 
         # Set the trainable parameters
-        if self.model_config['train_route_only']:
-            self.trainable_params = [p for name, p in self.lora_layers if "lora_route" in name]
-        else:
-            self.trainable_params = [p for name, p in self.lora_layers]
+        self.trainable_params = [p for name, p in self.lora_layers]
 
         # Unfreeze trainable parameters
         for p in self.trainable_params:
@@ -131,9 +130,9 @@ class OminiModel(L.LightningModule):
         if lora_path:
             # A generic self.flux_kontext_pipe.load_lora_weights(lora_path) won't work here:
             # it infers a plain LoraConfig from tensor shapes/key names, which cannot recover
-            # num_experts/expert_rank/top_k or recognize the expert_0..N/lora_route key layout
-            # our custom peft fork uses for MoE. Rebuild the adapter from lora_config (the same
-            # config the checkpoint was trained with) before loading its raw weights.
+            # r/lora_alpha/target_modules exactly as trained. Rebuild the adapter from
+            # lora_config (the same config the checkpoint was trained with) before loading its
+            # raw weights.
             assert lora_config, "lora_config is required to rebuild the adapter shape for lora_path"
             self.transformer.add_adapter(LoraConfig(**lora_config))
 
@@ -184,7 +183,7 @@ class OminiModel(L.LightningModule):
         return optimizer
 
     def training_step(self, batch, batch_idx):
-        step_loss = self.grpo_step(batch) if self.run_grpo else self.step(batch)
+        step_loss = self.rl_step(batch, batch_idx) if self.run_rl else self.step(batch)
         self.log_loss = (
             step_loss.item()
             if not hasattr(self, "log_loss")
@@ -192,15 +191,38 @@ class OminiModel(L.LightningModule):
         )
         return step_loss
 
-    def grpo_step(self, batch):
-        """Supervised flow-matching loss (respects task_expert_map, unchanged) plus a
-        router-level GRPO term scored by EditScore (always uses free routing -- RL needs
-        the router able to explore beyond whatever task_expert_map pins it to). See
-        grpo_rollout.compute_router_grpo_loss for the rollout/reward/PPO details."""
-        supervised_loss = self.step(batch)
-        rl_loss, stats = compute_router_grpo_loss(self, batch, self.reward_model, self.grpo_cfg)
+    def rl_step(self, batch, batch_idx):
+        """Supervised flow-matching loss plus an RL policy-gradient term scored by EditScore
+        (see full_grpo.compute_full_grpo_loss).
+
+        Manual optimization: compute_full_grpo_loss backward()s each recomputed rollout step
+        immediately (via the `backward_fn` callback below) rather than summing every step's
+        graph before one backward() -- that's what keeps peak memory from scaling with the
+        number of stochastic steps. Lightning requires manual accumulation/clipping to go along
+        with that (see __init__ and the configuration_validator error otherwise), so both are
+        done by hand here using the real accumulate_grad_batches/gradient_clip_val values
+        (train_moe.py sets the Trainer's own copies to 1/None for RL runs so Lightning doesn't
+        also try to apply them automatically).
+        """
+        opt = self.optimizers()
+        accum = self.accumulate_grad_batches
+
+        # supervised_loss = self.step(batch)
+        # self.manual_backward((self.rl_cfg.supervised_coeff * supervised_loss) / accum)
+
+        rl_loss_total, stats = compute_full_grpo_loss(
+            self, batch, self.reward_model, self.rl_cfg,
+            backward_fn=lambda t: self.manual_backward(t / accum),
+        )
         self.last_grpo_stats = stats
-        return self.grpo_cfg.supervised_coeff * supervised_loss + rl_loss
+
+        if (batch_idx + 1) % accum == 0:
+            if self.gradient_clip_val:
+                self.clip_gradients(opt, gradient_clip_val=self.gradient_clip_val, gradient_clip_algorithm="norm")
+            opt.step()
+            opt.zero_grad()
+
+        return rl_loss_total# + self.rl_cfg.supervised_coeff * supervised_loss.detach()
 
     def step(self, batch):
         imgs = batch["image"]
@@ -208,14 +230,6 @@ class OminiModel(L.LightningModule):
         condition_types = batch["condition_type"]
         prompts = batch["description"]
         position_delta = batch["position_delta"][0]
-        task = batch["task"][0] if "task" in batch else None
-
-        # Force a specific expert for this batch's task if the caller supplied a mapping;
-        # otherwise fall back to lora_route's own learned top-k choice.
-        if self.task_expert_map and task in self.task_expert_map:
-            set_fixed_routing(self.transformer, self.task_expert_map[task])
-        else:
-            clear_fixed_routing(self.transformer)
 
         with torch.no_grad():
             prompt_embeds, pooled_prompt_embeds, text_ids = prepare_text_input(
@@ -246,24 +260,17 @@ class OminiModel(L.LightningModule):
 
         # Forward pass
         concat_dim = 1 if self.use_sequence_conditioning else 2
-        routing_logits = {}
-        capture_ctx = (
-            capture_routing_logits(self.transformer, routing_logits)
-            if self.router_similarity_coeff > 0
-            else nullcontext()
+        transformer_out = self.transformer(
+            hidden_states=torch.cat((x_t, x_cond), dim=concat_dim),
+            timestep=t,
+            guidance=guidance,
+            pooled_projections=pooled_prompt_embeds,
+            encoder_hidden_states=prompt_embeds,
+            txt_ids=text_ids,
+            img_ids=img_ids,
+            joint_attention_kwargs=None,
+            return_dict=False,
         )
-        with capture_ctx:
-            transformer_out = self.transformer(
-                hidden_states=torch.cat((x_t, x_cond), dim=concat_dim),
-                timestep=t,
-                guidance=guidance,
-                pooled_projections=pooled_prompt_embeds,
-                encoder_hidden_states=prompt_embeds,
-                txt_ids=text_ids,
-                img_ids=img_ids,
-                joint_attention_kwargs=None,
-                return_dict=False,
-            )
         pred = transformer_out[0]
         if self.use_sequence_conditioning:
             # extra condition tokens were appended after the target tokens; discard their
@@ -273,10 +280,5 @@ class OminiModel(L.LightningModule):
         # Compute loss
         loss = torch.nn.functional.mse_loss(pred, (x_1 - x_0), reduction="mean")
         self.last_t = t.mean().item()
-
-        if self.router_similarity_coeff > 0:
-            sim_loss = compute_router_similarity_loss(self.transformer, routing_logits)
-            self.last_router_similarity_loss = sim_loss.item()
-            loss = loss + self.router_similarity_coeff * sim_loss
 
         return loss

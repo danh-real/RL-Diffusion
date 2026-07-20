@@ -114,10 +114,6 @@ class LoraLayer(BaseTunerLayer):
         # For Embedding layer
         self.lora_embedding_A = nn.ParameterDict({})
         self.lora_embedding_B = nn.ParameterDict({})
-        # For Moe Lora
-        self.lora_route = nn.ModuleDict({})
-        self.tau = nn.ParameterDict({}) # for race routing choice
-        self.last_route_mask = None  # hard expert-selection mask from the last infer_route_weight call, for aux losses
         # Mark the weight as unmerged
         self._disable_adapters = False
         self.merged_adapters = []
@@ -787,30 +783,13 @@ class Linear(nn.Module, LoraLayer):
         self.fan_in_fan_out = config.fan_in_fan_out
 
         self._active_adapter = adapter_name
-        self.num_experts = kwargs.get("num_experts", 1)
-        self.expert_rank = kwargs.get("expert_rank", 4)
-        self.expert_alpha = kwargs.get("expert_alpha", 4)
-        self.top_k = kwargs.get("top_k", 4)
-        self.blc_alpha = kwargs.get("blc_alpha", 0.0)
-        self.blc_weight = kwargs.get("blc_weight", 0.0)
 
-        if "ff.net" in kwargs["target_name"] or "proj_out" in kwargs["target_name"]:
-            self.moe_lora = True
-            self.update_moe_layer(
-                adapter_name,
-                r,
-                lora_alpha=lora_alpha,
-                config=config,
-            )
-        else:
-            self.moe_lora = False
-
-            self.update_layer(
-                adapter_name,
-                r,
-                lora_alpha=lora_alpha,
-                config=config,
-            )
+        self.update_layer(
+            adapter_name,
+            r,
+            lora_alpha=lora_alpha,
+            config=config,
+        )
         self.is_target_conv_1d_layer = is_target_conv_1d_layer
 
     def resolve_lora_variant(self, config: LoraConfig, **kwargs) -> Optional[LoraVariant]:
@@ -834,119 +813,6 @@ class Linear(nn.Module, LoraLayer):
             return ALoraLinearVariant()
         else:
             return DoraLinearVariant()
-        
-    def update_moe_layer(
-        self,
-        adapter_name,
-        r,
-        lora_alpha,
-        config
-    ):
-        # Get arguments from config
-        lora_dropout = config.lora_dropout
-        init_lora_weights = config.init_lora_weights
-        use_rslora = config.use_rslora
-        use_dora = config.use_dora
-        lora_bias = config.lora_bias
-        routing_choice = config.routing_choice
-        routing_act = config.routing_act
-        num_experts = config.num_experts
-        expert_rank = config.expert_rank
-        expert_alpha = config.expert_alpha
-    
-        self.routing_mode = "greedy"
-        self.imposed_route_weight = None
-        self.routing_choice = routing_choice
-        self.routing_act = routing_act
-
-        # RL-routing state (see infer_route_weight's "stochastic" branch and rl_utils.py).
-        # routing_mask: optional [B, L] bool set externally via rl_utils.set_routing_masks to
-        #   restrict which token positions get stochastic (vs. greedy) routing; None = all positions.
-        # stored_actions/_logits/_mask: populated only on a stochastic forward, consumed by
-        #   rl_utils.save_actions_batched / compute_routing_log_prob(_nograd) to build the GRPO loss.
-        self.routing_mask = None
-        self.stored_actions = None
-        self.stored_logits = None
-        self.stored_mask = None
-        self.stochastic_temperature = 1.0
-        
-        # This code works for linear layers, override for other layer types
-        if r <= 0 or num_experts <= 0 or expert_rank <= 0:
-            raise ValueError(f"`r` should be a positive integer value but the value passed is {r}")
-        if self.top_k > num_experts:
-            raise ValueError(f"`top_k` should be a positive integer value but the value passed is {self.top_k}")
-
-        self.r[adapter_name] = expert_rank
-        self.lora_alpha[adapter_name] = expert_alpha
-        if lora_dropout > 0.0:
-            lora_dropout_layer = nn.Dropout(p=lora_dropout)
-        else:
-            lora_dropout_layer = nn.Identity()
-            
-        if self.routing_choice == "race":
-            self.tau[adapter_name] = nn.Parameter(torch.zeros(1))
-
-        self.lora_dropout.update(nn.ModuleDict({adapter_name: lora_dropout_layer}))
-
-        self.lora_A[adapter_name] = nn.ModuleDict()
-        self.lora_B[adapter_name] = nn.ModuleDict()
-        for i in range(num_experts):
-            expert_key = f"expert_{i}"
-            expert_name = f"{adapter_name}_expert_{i}"
-            self.lora_A[adapter_name][expert_key] = nn.Linear(self.in_features, expert_rank, bias=False)
-            self.lora_B[adapter_name][expert_key] = nn.Linear(expert_rank, self.out_features, bias=lora_bias)
-            self.r[expert_name] = expert_rank
-            self.lora_alpha[expert_name] = expert_alpha
-            self.lora_bias[expert_name] = lora_bias
-            self.lora_dropout.update(nn.ModuleDict({expert_name: lora_dropout_layer}))
-            self.scaling[expert_name] = expert_alpha / expert_rank
-
-        self.lora_route[adapter_name] = nn.Linear(self.in_features, num_experts, bias=False)
-        self.lora_bias[adapter_name] = lora_bias
-
-        if use_rslora:
-            self.scaling[adapter_name] = expert_alpha / math.sqrt(expert_rank)
-        else:
-            self.scaling[adapter_name] = expert_alpha / expert_rank
-
-        # for inits that require access to the base weight, use gather_param_ctx so that the weight is gathered when using DeepSpeed
-        if isinstance(init_lora_weights, str) and init_lora_weights.startswith("pissa"):
-            with gather_params_ctx(self.get_base_layer().weight):
-                self.pissa_init(adapter_name, init_lora_weights)
-        elif isinstance(init_lora_weights, str) and init_lora_weights.lower() == "olora":
-            with gather_params_ctx(self.get_base_layer().weight):
-                self.olora_init(adapter_name)
-        elif init_lora_weights == "loftq":
-            with gather_params_ctx(self.get_base_layer().weight):
-                self.loftq_init(adapter_name)
-        elif init_lora_weights == "eva":
-            for i in range(num_experts):
-                nn.init.zeros_(self.lora_B[adapter_name][f"expert_{i}"].weight)
-        elif init_lora_weights:
-            # reset_lora_parameters() only knows flat adapter_name -> nn.Linear lookups,
-            # so it can't reach the nested per-expert modules; init them directly here.
-            for i in range(num_experts):
-                expert_A = self.lora_A[adapter_name][f"expert_{i}"]
-                expert_B = self.lora_B[adapter_name][f"expert_{i}"]
-                if init_lora_weights is True:
-                    nn.init.kaiming_uniform_(expert_A.weight, a=math.sqrt(5))
-                elif init_lora_weights.lower() == "gaussian":
-                    nn.init.normal_(expert_A.weight, std=1 / expert_rank)
-                else:
-                    raise ValueError(f"Unknown initialization {init_lora_weights=}")
-                nn.init.zeros_(expert_B.weight)
-                if lora_bias:
-                    nn.init.zeros_(expert_B.bias)
-        # call this before dora_init
-        self._move_adapter_to_device_of_base_layer(adapter_name)
-
-        if use_dora:
-            self.dora_init(adapter_name)
-            self.use_dora[adapter_name] = True
-        else:
-            self.use_dora[adapter_name] = False
-
-        self.set_adapter(self.active_adapters)
 
     def merge(self, safe_merge: bool = False, adapter_names: Optional[list[str]] = None) -> None:
         """
@@ -1073,10 +939,6 @@ class Linear(nn.Module, LoraLayer):
         return output_tensor
 
     def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
-        
-        if self.moe_lora:
-            return self.moe_forward(x, *args, **kwargs)
-        
         self._check_forward_args(x, *args, **kwargs)
         adapter_names = kwargs.pop("adapter_names", None)
         variant_kwargs = {k: kwargs.pop(k, None) for k in VARIANT_KWARG_KEYS}  # don't pass these to base_layer
