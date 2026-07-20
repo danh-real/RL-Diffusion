@@ -72,8 +72,8 @@ train:
 
     reward:
       type: "editscore"
-      model_id: "ckpt/Qwen3-VL-8B-Instruct"
-      lora_id: "ckpt/EditScore-Qwen3-VL-8B-Instruct"
+      model_id: "/data/sd/Diffusion-Edit/ckpt/Qwen3-VL-8B-Instruct"
+      lora_id: "/data/sd/Diffusion-Edit/ckpt/EditScore-Qwen3-VL-8B-Instruct"
       device: "cuda:4"           # separate device from the policy model -- now actually honored,
                                   # see src/train/editscore_reward.py's _pin_qwen3vl_device
       dtype: "bfloat16"
