@@ -192,7 +192,7 @@ def main():
     # passed into OminiModel(...) above -- instead of via the Trainer.
     trainer = L.Trainer(
         accelerator="gpu",
-        devices=[1,2,3,4],
+        devices=[1,2,3],
         accumulate_grad_batches=1 if trainable_model.run_rl else training_config["accumulate_grad_batches"],
         callbacks=training_callbacks,
         enable_checkpointing=False,

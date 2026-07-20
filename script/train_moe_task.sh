@@ -10,7 +10,7 @@ export XFL_CONFIG=./config/${CONFIG_FILE}
 echo "Using config: $XFL_CONFIG"
 export TOKENIZERS_PARALLELISM=true
 export PYTHONPATH=.
-export CUDA_VISIBLE_DEVICES=0,1,2,3,4
+export CUDA_VISIBLE_DEVICES=0,1,2,3
 # Reduces allocator fragmentation -- full_grpo's rollout/recompute passes cycle through many
 # different-sized activation tensors per step, and the policy GPU already runs close to full
 # (frozen transformer+T5 alone is ~34GB of the 47.5GB card). See PyTorch's own suggestion in the
@@ -29,4 +29,4 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # replica). --num_processes 1 keeps a single Flux copy on GPU0 (see train_moe.py's
 # torch.cuda.set_device(rank), rank defaults to 0 with no LOCAL_RANK set), leaving GPU1 free for
 # the reward model (config: rl.reward.device) -- see editscore_reward.py's _pin_qwen3vl_device.
-accelerate launch --num_processes 4 --main_process_port ${PORT} -m src.train.train_moe
+accelerate launch --num_processes 3 --main_process_port ${PORT} -m src.train.train_moe
