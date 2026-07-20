@@ -7,8 +7,6 @@ model:
   add_cond_attn: false
   latent_lora: false
   use_sep: false
-  use_type_embedding: false
-  train_route_only: false      # unfreeze expert LoRA A/B too, not just lora_route -- see rl.algorithm below
 
 train:
   batch_size: 1
@@ -58,7 +56,7 @@ train:
                                   # training is stable, watching nvidia-smi headroom as you go.
     num_sampling_steps: 10        # T — SDE/Euler steps for the RL rollout only
                                   # (independent of any inference-time step count)
-    stochastic_step_ratio: 0.2    # fraction of the T steps that inject SDE noise (the RL action);
+    stochastic_step_ratio: 0.1    # fraction of the T steps that inject SDE noise (the RL action);
                                   # the rest are plain deterministic Euler and contribute no policy gradient
     noise_scale: 0.7              # a in sigma_t = a*sqrt(t/(1-t)) -- paper's ablation optimum
     clip_eps: 0.0001              # PPO clip range
@@ -72,14 +70,14 @@ train:
 
     reward:
       type: "editscore"
-      model_id: "/data/sd/Diffusion-Edit/ckpt/Qwen3-VL-8B-Instruct"
-      lora_id: "/data/sd/Diffusion-Edit/ckpt/EditScore-Qwen3-VL-8B-Instruct"
-      device: "cuda:3"           # separate device from the policy model -- now actually honored,
+      model_id: "ckpt/Qwen3-VL-8B-Instruct"
+      lora_id: "ckpt/EditScore-Qwen3-VL-8B-Instruct"
+      device: "cuda:3"            # separate device from the policy model -- now actually honored,
                                   # see src/train/editscore_reward.py's _pin_qwen3vl_device
       dtype: "bfloat16"
-      k_ensemble: 1               # Avg@K judge passes per image (paper's self-ensemble); raise
+      k_ensemble: 1                # Avg@K judge passes per image (paper's self-ensemble); raise
                                    # once the reward signal itself is validated (cost multiplies by K)
-      aggregation: "min"          # SC's two sub-scores (editing success, overediting) and PQ's
+      aggregation: "min"           # SC's two sub-scores (editing success, overediting) and PQ's
                                    # two sub-scores (naturalness, artifacts) each collapse to a
                                    # single scalar via min() rather than mean() -- stricter: an
                                    # edit only gets credit if it isn't badly broken on either axis
@@ -94,4 +92,4 @@ train:
     type: "AdamW"
     params:
       lr: 0.0004
-      weight_decay: 0.0
+      weight_decay: 0.01

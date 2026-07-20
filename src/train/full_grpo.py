@@ -301,7 +301,6 @@ def compute_full_grpo_loss(
         rewards_g.std(dim=0, keepdim=True) + 1e-8
     )
     advantages = advantages.reshape(G * B).detach()
-    print("advantages", advantages)
     prompt_embeds_g, pooled_g, x_cond_g, guidance = _repeat_conditioning(
         prompt_embeds, pooled_prompt_embeds, x_cond, G, B, pl_module.device,
         pl_module.transformer.config.guidance_embeds,
@@ -396,11 +395,8 @@ def compute_full_grpo_loss(
     # clip subgradient at this ratio for free instead of hand-deriving the piecewise cases.
     new_logprob_leaf = new_logprob_value.clone().requires_grad_(True)
     ratio = torch.exp(new_logprob_leaf - old_logprob)
-    print("ratio", ratio)
     clipped = torch.clamp(ratio, 1 - cfg.clip_eps, 1 + cfg.clip_eps)
-    print(ratio * advantages, clipped * advantages)
     rl_loss = -torch.min(ratio * advantages, clipped * advantages).mean()
-    print("rl_loss", rl_loss)
     (cfg.rl_coeff * rl_loss).backward()
     # mean over steps in the real new_logprob -> distribute the coefficient evenly per step.
     step_coeff = (new_logprob_leaf.grad / num_steps).detach()

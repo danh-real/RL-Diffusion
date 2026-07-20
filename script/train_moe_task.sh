@@ -22,11 +22,4 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 # export TORCH_DISTRIBUTED_DEBUG=DETAIL
 
-# This box has 2 physical GPUs (see `nvidia-smi`), and accelerate's default multi-GPU
-# detection would otherwise launch one process per visible GPU -- each with its own full Flux
-# Kontext replica, leaving no free GPU for the EditScore reward model (both GPUs already fully
-# claimed by one Flux copy each, so rank 1's reward model would collide with rank 1's own Flux
-# replica). --num_processes 1 keeps a single Flux copy on GPU0 (see train_moe.py's
-# torch.cuda.set_device(rank), rank defaults to 0 with no LOCAL_RANK set), leaving GPU1 free for
-# the reward model (config: rl.reward.device) -- see editscore_reward.py's _pin_qwen3vl_device.
 accelerate launch --num_processes 3 --main_process_port ${PORT} -m src.train.train_moe

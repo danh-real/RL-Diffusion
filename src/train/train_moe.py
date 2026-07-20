@@ -156,7 +156,7 @@ def main():
         flux_fill_id=config["flux_path"],
         lora_path=config["lora_path"],
         lora_config=training_config["lora_config"],
-        device=f"cuda",
+        device="cuda",
         dtype=getattr(torch, config["dtype"]),
         optimizer_config=training_config["optimizer"],
         model_config=config.get("model", {}),
@@ -192,7 +192,7 @@ def main():
     # passed into OminiModel(...) above -- instead of via the Trainer.
     trainer = L.Trainer(
         accelerator="gpu",
-        devices=[1,2,3],
+        devices=[0,1,2],
         accumulate_grad_batches=1 if trainable_model.run_rl else training_config["accumulate_grad_batches"],
         callbacks=training_callbacks,
         enable_checkpointing=False,
