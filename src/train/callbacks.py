@@ -97,16 +97,22 @@ class TrainingCallback(L.Callback):
         self._step_time = now - self._step_start
         self._batch_end = now
 
-        gradient_size = 0
-        max_gradient_size = 0
-        count = 0
-        for _, param in pl_module.named_parameters():
-            if param.grad is not None:
-                gradient_size += param.grad.norm(2).item()
-                max_gradient_size = max(max_gradient_size, param.grad.norm(2).item())
-                count += 1
-        if count > 0:
-            gradient_size /= count
+        # Manual-optimization (RL) runs step and zero the grads inside training_step, so the
+        # parameters carry no .grad by the time this hook runs -- rl_step snapshots the norms
+        # just before zeroing and leaves them here instead (see model.py's rl_step).
+        if hasattr(pl_module, "last_grad_stats"):
+            gradient_size, max_gradient_size = pl_module.last_grad_stats
+        else:
+            gradient_size = 0
+            max_gradient_size = 0
+            count = 0
+            for _, param in pl_module.named_parameters():
+                if param.grad is not None:
+                    gradient_size += param.grad.norm(2).item()
+                    max_gradient_size = max(max_gradient_size, param.grad.norm(2).item())
+                    count += 1
+            if count > 0:
+                gradient_size /= count
 
         self.total_steps += 1
 
@@ -166,7 +172,8 @@ class TrainingCallback(L.Callback):
                 grpo_stats = pl_module.last_grpo_stats
                 reward_str = (
                     f", Reward mean: {grpo_stats['reward_mean']:.4f}, "
-                    f"Reward std: {grpo_stats['reward_std']:.4f}"
+                    f"Reward std: {grpo_stats['reward_std']:.4f}, "
+                    f"SDE steps: [{grpo_stats['sde_steps']}]"
                 )
             print(
                 f"Epoch: {trainer.current_epoch}, "

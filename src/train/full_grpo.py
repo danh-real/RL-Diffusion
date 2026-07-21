@@ -285,6 +285,7 @@ def compute_full_grpo_loss(
         return zero, {
             "reward_mean": 0.0, "reward_std": 0.0, "rl_loss": 0.0,
             "kl_mean": 0.0, "kl_loss": 0.0, "ratio_mean": 1.0,
+            "sde_steps": "",
         }
 
     height, width = imgs.shape[-2:]
@@ -419,5 +420,8 @@ def compute_full_grpo_loss(
         "kl_mean": kl_mean_value.item(),
         "kl_loss": (cfg.kl_coeff * kl_mean_value).item(),
         "ratio_mean": ratio.mean().item(),
+        # comma-separated (not a list) so every wandb.log call reports the same value type
+        # regardless of how many stochastic steps got sampled that iteration.
+        "sde_steps": ", ".join(str(i) for i in sorted(step_captures.keys())),
     }
     return (cfg.rl_coeff * rl_loss).detach(), stats

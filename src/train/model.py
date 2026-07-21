@@ -215,10 +215,23 @@ class OminiModel(L.LightningModule):
             backward_fn=lambda t: self.manual_backward(t / accum),
         )
         self.last_grpo_stats = stats
+        self.last_sde_steps = stats["sde_steps"]
 
         if (batch_idx + 1) % accum == 0:
             if self.gradient_clip_val:
                 self.clip_gradients(opt, gradient_clip_val=self.gradient_clip_val, gradient_clip_algorithm="norm")
+            # Snapshot the grad norms BEFORE zero_grad(): under manual optimization the step
+            # happens inside training_step, so by the time callbacks.py's on_train_batch_end
+            # loops over the parameters every .grad is already None (zero_grad defaults to
+            # set_to_none=True) and it would report a flat 0 every step. Same convention as
+            # that loop (mean and max of the per-parameter L2 norms) so the logged series is
+            # comparable with the automatic-optimization/supervised runs.
+            grad_norms = [
+                p.grad.norm(2).item() for p in self.trainable_params if p.grad is not None
+            ]
+            self.last_grad_stats = (
+                (sum(grad_norms) / len(grad_norms), max(grad_norms)) if grad_norms else (0.0, 0.0)
+            )
             opt.step()
             opt.zero_grad()
 
