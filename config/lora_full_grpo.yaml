@@ -10,7 +10,7 @@ model:
 
 train:
   batch_size: 1
-  accumulate_grad_batches: 8
+  accumulate_grad_batches: 1
   dataloader_workers: 4
   save_interval: 100
   sample_interval: 100
@@ -18,6 +18,13 @@ train:
   gradient_checkpointing: true
   save_path: "runs/task-specific-lora-full-grpo"
   print_every_n_steps: 1
+
+  # Allocated/reserved VRAM is printed and logged to wandb every step unconditionally (cheap).
+  # Turn this on only once that shows `allocated` genuinely climbing: it records a Python stack
+  # for every alloc/free, then dumps a snapshot to the run dir at memory_snapshot_step and stops.
+  # Open the .pickle at https://pytorch.org/memory_viz to see what is holding the memory.
+  memory_debug: false
+  memory_snapshot_step: 40
 
   condition_type: "edit"
   dataset:
@@ -58,10 +65,10 @@ train:
                                   # (independent of any inference-time step count)
     stochastic_step_ratio: 0.1    # fraction of the T steps that inject SDE noise (the RL action);
                                   # the rest are plain deterministic Euler and contribute no policy gradient
-    noise_scale: 0.7              # a in sigma_t = a*sqrt(t/(1-t)) -- paper's ablation optimum
+    noise_scale: 0.9              # a in sigma_t = a*sqrt(t/(1-t)) -- paper's ablation optimum
     clip_eps: 0.0001              # PPO clip range
     rl_coeff: 1.0                 # weight of the FlowGRPO policy-gradient loss
-    kl_coeff: 0.04                # weight of KL(policy || frozen base model, adapters disabled);
+    kl_coeff: 0.0                 # weight of KL(policy || frozen base model, adapters disabled);
                                   # 0 disables it (adds one extra no_grad forward per sampled step
                                   # when > 0) -- start small (e.g. 0.001-0.01) if reward hacking shows up
     supervised_coeff: 0.0         # weight of the plain flow-matching loss, kept for stability

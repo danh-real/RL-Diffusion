@@ -11,11 +11,6 @@ echo "Using config: $XFL_CONFIG"
 export TOKENIZERS_PARALLELISM=true
 export PYTHONPATH=.
 export CUDA_VISIBLE_DEVICES=0,1,2,3
-# Reduces allocator fragmentation -- full_grpo's rollout/recompute passes cycle through many
-# different-sized activation tensors per step, and the policy GPU already runs close to full
-# (frozen transformer+T5 alone is ~34GB of the 47.5GB card). See PyTorch's own suggestion in the
-# "reserved but unallocated" OOM message.
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 # # Debugging variable
 # export NCCL_DEBUG=INFO

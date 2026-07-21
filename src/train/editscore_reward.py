@@ -20,8 +20,10 @@ independent stochastic judge passes -- also handled inside `EditScore.evaluate()
 from __future__ import annotations
 
 import contextlib
+import random
 from typing import List
 
+import numpy as np
 import torch
 from editscore import EditScore
 from PIL import Image
@@ -50,6 +52,36 @@ def _pin_qwen3vl_device(device: torch.device):
         yield
     finally:
         Qwen3VLForConditionalGeneration.from_pretrained = classmethod(original)
+
+
+@contextlib.contextmanager
+def _preserve_rng_state():
+    """Restore the process-global RNG state after a judge call.
+
+    editscore's Qwen3VL.inference() calls its own set_seed() on EVERY invocation (see
+    editscore/mllm_tools/qwen3vl.py), which reseeds `random`, `numpy`, `torch` AND all CUDA
+    devices -- and EditScore.evaluate passes a CONSTANT seed (`self.seed + i`). Unguarded, that
+    rewinds the whole process's RNG to the same state once per scored rollout, so the next
+    training step redraws the SAME initial noise (full_grpo's x1_single), picks the SAME
+    stochastic step index (its random.sample call), and injects the SAME SDE noise -- collapsing
+    the very stochasticity the GRPO advantage is estimated over.
+
+    Snapshot/restore rather than reseed-with-a-fresh-value: the judge is entitled to its own
+    deterministic sampling (that's the paper's Avg@K protocol), it just must not leak that
+    determinism back into the training loop.
+    """
+    py_state = random.getstate()
+    np_state = np.random.get_state()
+    torch_state = torch.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    try:
+        yield
+    finally:
+        random.setstate(py_state)
+        np.random.set_state(np_state)
+        torch.set_rng_state(torch_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
 
 
 class EditScoreReward:
@@ -98,7 +130,7 @@ class EditScoreReward:
         device_ctx = (
             torch.cuda.device(self.device) if self.device.index is not None else contextlib.nullcontext()
         )
-        with device_ctx:
+        with device_ctx, _preserve_rng_state():
             result = self.model.evaluate([cond_img, out_img], instruction)
         return float(result["overall"])
 

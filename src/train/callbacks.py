@@ -68,6 +68,21 @@ class TrainingCallback(L.Callback):
         self._step_start: float = 0.0
         self._batch_end: float | None = None
 
+        # Memory instrumentation. `memory_debug` additionally records the full allocation history
+        # and dumps a snapshot at `memory_snapshot_step` -- expensive (every alloc/free gets a
+        # captured Python stack), so it stays opt-in via the yaml.
+        self.memory_debug = training_config.get("memory_debug", False)
+        self.memory_snapshot_step = training_config.get("memory_snapshot_step", 40)
+        self._memory_baseline: tuple[float, float] | None = None
+
+    def on_train_start(self, trainer, pl_module):
+        if self.memory_debug:
+            torch.cuda.memory._record_memory_history(max_entries=100_000)
+            print(
+                f"[Memory] recording allocation history on {pl_module.device}; "
+                f"snapshot will be dumped at step {self.memory_snapshot_step}"
+            )
+
     def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
         # Getting time
         now = time.time()
@@ -95,6 +110,32 @@ class TrainingCallback(L.Callback):
 
         self.total_steps += 1
 
+        # `allocated` = what live tensors actually hold; `reserved` = what the caching allocator
+        # has taken from the driver (what nvidia-smi shows). Both are reported as a delta against
+        # the first completed step -- the baseline AFTER the optimizer's state tensors exist, so
+        # that one-time jump isn't mistaken for growth. Reading the two apart is the whole point:
+        #   allocated flat, reserved climbing -> allocator caching / fragmentation
+        #   allocated climbing                -> genuine retention; rerun with memory_debug: true
+        #                                        and inspect the dumped snapshot
+        allocated_mib = torch.cuda.memory_allocated(pl_module.device) / 2**20
+        reserved_mib = torch.cuda.memory_reserved(pl_module.device) / 2**20
+        if self._memory_baseline is None:
+            self._memory_baseline = (allocated_mib, reserved_mib)
+        alloc_delta = allocated_mib - self._memory_baseline[0]
+        reserved_delta = reserved_mib - self._memory_baseline[1]
+
+        if self.memory_debug and self.total_steps == self.memory_snapshot_step:
+            snapshot_path = os.path.join(
+                self.save_path, self.run_name, f"memory_snapshot_step{self.total_steps}.pickle"
+            )
+            torch.cuda.memory._dump_snapshot(snapshot_path)
+            # Stop recording once dumped -- the history buffer itself grows unboundedly.
+            torch.cuda.memory._record_memory_history(enabled=None)
+            print(
+                f"[Memory] snapshot dumped to {snapshot_path} (recording stopped). "
+                "Open it at https://pytorch.org/memory_viz"
+            )
+
         # Print training progress every n steps
         if self.use_wandb:
             report_dict = {
@@ -102,6 +143,10 @@ class TrainingCallback(L.Callback):
                 "steps": self.total_steps,
                 "epoch": trainer.current_epoch,
                 "gradient_size": gradient_size,
+                "memory/allocated_mib": allocated_mib,
+                "memory/reserved_mib": reserved_mib,
+                "memory/allocated_delta_mib": alloc_delta,
+                "memory/reserved_delta_mib": reserved_delta,
             }
             loss_value = outputs["loss"].item() * trainer.accumulate_grad_batches
             report_dict["loss"] = loss_value
@@ -131,7 +176,9 @@ class TrainingCallback(L.Callback):
                 f"Max gradient size: {max_gradient_size:.4f}, "
                 f"Training time: {self._step_time * 1000:.1f} ms, "
                 f"Data time: {data_load_str}"
-                f"{reward_str}"
+                f"{reward_str}, "
+                f"Mem alloc: {allocated_mib:.0f} MiB ({alloc_delta:+.0f}), "
+                f"reserved: {reserved_mib:.0f} MiB ({reserved_delta:+.0f})"
             )
 
         # Save LoRA weights at specified intervals
